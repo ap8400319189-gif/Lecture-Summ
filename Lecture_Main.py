@@ -1198,6 +1198,77 @@ def summary_markdown(data) -> str:
     return summary_to_markdown(data)
 
 
+def save_results(upload_id: str, transcript: str, summary_data, summary_error: str) -> bool:
+    """Store the transcript and summary on the lecture's own database row, next to its recording."""
+    import json
+    try:
+        clean = json.loads(json.dumps(summary_data, default=str)) if summary_data else None
+        res = (
+            sb().table("lecture_uploads")
+            .update({
+                "transcript": transcript,
+                "summary_data": clean,
+                "summary_error": summary_error or None,
+                "processed_at": datetime.now(ZoneInfo("UTC")).isoformat(),
+            })
+            .eq("id", upload_id)
+            .execute()
+        )
+        return bool(res.data)
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
+def list_saved_lectures() -> list:
+    """Lectures that already have saved results, newest first (no big text, just labels)."""
+    try:
+        return (
+            sb().table("lecture_uploads")
+            .select("id,file_name,size_bytes,processed_at")
+            .not_.is_("processed_at", "null")
+            .order("processed_at", desc=True)
+            .limit(50)
+            .execute()
+            .data
+        ) or []
+    except Exception:
+        return []
+
+
+def open_saved_lecture(upload_id: str) -> bool:
+    """Load one lecture's saved transcript and summary into the Results page."""
+    try:
+        rows = (
+            sb().table("lecture_uploads")
+            .select("id,file_name,size_bytes,transcript,summary_data,summary_error")
+            .eq("id", upload_id)
+            .limit(1)
+            .execute()
+            .data
+        ) or []
+    except Exception:
+        traceback.print_exc()
+        return False
+    if not rows or not (rows[0].get("transcript") or "").strip():
+        return False
+    row = rows[0]
+    data = row.get("summary_data") or None
+    try:
+        markdown = summary_markdown(data) if data else ""
+    except Exception:
+        markdown = ""
+    st.session_state.transcript = row["transcript"]
+    st.session_state.summary_data = data
+    st.session_state.summary_error = row.get("summary_error") or ""
+    st.session_state.summary = markdown
+    st.session_state.uploaded_file_name = row.get("file_name") or ""
+    st.session_state.uploaded_file_size = f"{(row.get('size_bytes') or 0) / (1024 * 1024):.2f} MB"
+    st.session_state.results_upload_id = upload_id
+    st.session_state.processed = True
+    return True
+
+
 def card(name: str):
     """A raised card that really wraps the widgets inside it."""
     return st.container(key=f"card_{name}")
@@ -1539,7 +1610,7 @@ with st.sidebar:
         if st.button("Upload lecture", key="nav_upload", icon=":material/cloud_upload:", use_container_width=True):
             go("upload")
         if st.button("Results", key="nav_results", icon=":material/description:", use_container_width=True):
-            go("results" if st.session_state.processed else "upload")
+            go("results")
         if st.button("My files", key="nav_files", icon=":material/folder:", use_container_width=True):
             st.session_state.confirm_delete = None
             go("files")
@@ -2225,6 +2296,9 @@ else:
                     show_stage("Writing your summary...")
                     ui["bar"].progress(1.0)
                     summary_data, summary_error = run_summary(transcript)
+                    saved_ok = save_results(upload_id, transcript, summary_data, summary_error)
+                    st.session_state.results_upload_id = upload_id
+                    st.session_state.results_save_failed = not saved_ok
 
                     stage_box.empty()
                     ui["bar"].empty()
@@ -2239,6 +2313,12 @@ else:
 
         # Results screen
         elif screen == "results":
+            # After a refresh nothing is in memory, so bring back the newest saved lecture.
+            saved_lectures = list_saved_lectures()
+            if not st.session_state.processed and saved_lectures:
+                if open_saved_lecture(saved_lectures[0]["id"]):
+                    st.rerun()
+
             transcript = (st.session_state.get("transcript") or "").strip()
             summary = (st.session_state.get("summary") or "").strip()
 
@@ -2271,6 +2351,23 @@ else:
                         unsafe_allow_html=True,
                     )
                     st.markdown('<span class="status-pill">Complete</span>', unsafe_allow_html=True)
+                    if st.session_state.get("results_save_failed"):
+                        st.warning("These results couldn't be saved, so they will disappear if you refresh this page. Download them now.")
+                    elif st.session_state.get("results_upload_id"):
+                        st.caption("Saved to your account. You can come back to these results any time.")
+
+                    if len(saved_lectures) > 1:
+                        ids = [r["id"] for r in saved_lectures]
+                        current_id = st.session_state.get("results_upload_id")
+                        names = {r["id"]: r["file_name"] for r in saved_lectures}
+                        picked = st.selectbox(
+                            "Saved lectures", ids,
+                            index=ids.index(current_id) if current_id in ids else 0,
+                            format_func=lambda i: names[i],
+                        )
+                        if picked != current_id and open_saved_lecture(picked):
+                            st.session_state.results_save_failed = False
+                            st.rerun()
                     if is_sample:
                         st.caption("Showing sample text. Real transcription isn't connected yet.")
 
@@ -2304,6 +2401,8 @@ else:
                                 st.session_state.summary_data = data
                                 st.session_state.summary_error = err
                                 st.session_state.summary = summary_markdown(data)
+                                if st.session_state.get("results_upload_id"):
+                                    save_results(st.session_state.results_upload_id, transcript, data, err)
                                 st.rerun()
 
                         # PDF / Word study notes (built from the structured summary)
@@ -2417,14 +2516,25 @@ else:
                     st.success(notice)
 
                 try:
-                    files = (
-                        sb().table("lecture_uploads")
-                        .select("id,file_name,size_bytes,status,created_at")
-                        .order("created_at", desc=True)
-                        .limit(100)
-                        .execute()
-                        .data
-                    ) or []
+                    try:
+                        files = (
+                            sb().table("lecture_uploads")
+                            .select("id,file_name,size_bytes,status,created_at,processed_at")
+                            .order("created_at", desc=True)
+                            .limit(100)
+                            .execute()
+                            .data
+                        ) or []
+                    except Exception:
+                        # The results columns aren't added to the database yet.
+                        files = (
+                            sb().table("lecture_uploads")
+                            .select("id,file_name,size_bytes,status,created_at")
+                            .order("created_at", desc=True)
+                            .limit(100)
+                            .execute()
+                            .data
+                        ) or []
                 except Exception as e:
                     st.error(friendly_error(e))
                     files = []
@@ -2433,6 +2543,13 @@ else:
 
                 def forget_if_open(deleted_id: str) -> None:
                     # Don't leave a deleted lecture's results/progress on screen.
+                    if st.session_state.get("results_upload_id") == deleted_id:
+                        st.session_state.results_upload_id = ""
+                        st.session_state.processed = False
+                        st.session_state.transcript = ""
+                        st.session_state.summary = ""
+                        st.session_state.summary_data = None
+                        st.session_state.summary_error = ""
                     if st.session_state.get("drive_upload_id") == deleted_id:
                         st.session_state.drive_upload_id = ""
                         st.session_state.last_processed_upload_id = ""
@@ -2457,7 +2574,17 @@ else:
                     size = f"{(f.get('size_bytes') or 0) / (1024 * 1024):.2f} MB"
                     label = status_labels.get(f.get("status"), str(f.get("status") or ""))
 
-                    info_col, btn_col = st.columns([5, 1.4], vertical_alignment="center")
+                    has_results = bool(f.get("processed_at"))
+                    if has_results:
+                        label = f"{label} · Results saved"
+                    info_col, view_col, btn_col = st.columns([5, 1.5, 1.4], vertical_alignment="center")
+                    with view_col:
+                        if has_results and st.button("View results", key=f"view_{uid}", use_container_width=True):
+                            if open_saved_lecture(uid):
+                                st.session_state.results_save_failed = False
+                                go("results")
+                            else:
+                                st.error("Couldn't open these results. Please try again.")
                     with info_col:
                         st.markdown(
                             f'<div class="row"><div class="row-icon">🎙️</div>'
