@@ -1,5 +1,6 @@
 import html
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +85,8 @@ defaults = {
     "processed_count": 0,       # lectures processed this session
     "history": [],              # [{"name", "size", "time"}] for the Recent lectures card
     "history_loaded": False,
+    "transcript": "",             # full transcript text for the Results page
+    "summary": "",                # markdown summary for the Results page
 }
 for key, value in defaults.items():
     if key not in st.session_state:
@@ -860,6 +863,53 @@ st.markdown(f"<style>{theme_vars}{static_css}</style>", unsafe_allow_html=True)
 # ------------------------------------------------------------
 # UI helpers
 # ------------------------------------------------------------
+RESULTS_CSS = """
+.tx-box { max-height: 430px; overflow-y: auto; padding: 16px 18px; border-radius: 14px;
+          background: var(--surface-2); border: 1px solid var(--border); }
+.tx-box p { margin: 0 0 14px; line-height: 1.7; color: var(--text); font-size: 0.95rem; }
+.tx-box p:last-child { margin-bottom: 0; }
+.tx-box mark { background: var(--glow); color: var(--text); border-radius: 4px; padding: 0 3px; }
+.tx-meta { color: var(--muted); font-size: 0.8rem; margin: 8px 0 10px; }
+"""
+
+# Shown only until real transcription is connected.
+SAMPLE_TRANSCRIPT = (
+    "Welcome to today's lecture. We will introduce the main topic, define the key concepts, "
+    "and review a few examples. First, focus on understanding the problem. Next, identify the "
+    "important terms and how they relate to each other. Finally, use the examples to test your "
+    "understanding and revise the main points after class."
+)
+SAMPLE_SUMMARY = "\n".join([
+    "## Lecture summary",
+    "",
+    "- **Main idea:** Understand the topic by identifying its core concepts and relationships.",
+    "- **Key points:** Learn the definitions, follow the examples, and connect each concept to the problem.",
+    "- **Suggested revision:** Review the key terms, then explain each example in your own words.",
+    "- **Next step:** Re-read the transcript and note any terms you want to look up.",
+])
+
+
+def split_paragraphs(text: str, sentences_per_para: int = 4) -> list[str]:
+    """Whisper returns one long block of text; break it into readable paragraphs."""
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    return [
+        " ".join(sentences[i:i + sentences_per_para])
+        for i in range(0, len(sentences), sentences_per_para)
+    ]
+
+
+def highlight(text: str, query: str) -> str:
+    """HTML-escape the text, then wrap search matches in <mark>."""
+    safe = html.escape(text)
+    if not query:
+        return safe
+    pattern = re.compile(re.escape(html.escape(query)), re.IGNORECASE)
+    return pattern.sub(lambda m: f"<mark>{m.group(0)}</mark>", safe)
+
+
+# ============================================================
+
+
 def card(name: str):
     """A raised card that really wraps the widgets inside it."""
     return st.container(key=f"card_{name}")
@@ -1787,8 +1837,6 @@ else:
                     key="drive_uploader",
                     default=None,
                 )
-                    if upload_result:
-                        st.write(upload_result)
 
                     if (
                         isinstance(upload_result, dict)
@@ -1840,40 +1888,42 @@ else:
 
         # Results screen
         elif screen == "results":
+            transcript = (st.session_state.get("transcript") or "").strip()
+            summary = (st.session_state.get("summary") or "").strip()
+
+            # Until the real pipeline fills these in, show sample text so the page still works.
+            is_sample = False
+            if st.session_state.processed and not transcript:
+                transcript, summary, is_sample = SAMPLE_TRANSCRIPT, SAMPLE_SUMMARY, True
+
             if not st.session_state.processed:
                 st.info("There are no completed results yet. Upload a recording to get started.")
                 if st.button("Upload a lecture", use_container_width=True):
                     go("upload")
             else:
-                transcript = (
-                    "Welcome to today's lecture. We will introduce the main topic, define the key concepts, "
-                    "and review a few examples. First, focus on understanding the problem. Next, identify the "
-                    "important terms and how they relate to each other. Finally, use the examples to test your "
-                    "understanding and revise the main points after class."
-                )
-                summary_lines = [
-                    "## Lecture summary",
-                    "",
-                    "- **Main idea:** Understand the topic by identifying its core concepts and relationships.",
-                    "- **Key points:** Learn the definitions, follow the examples, and connect each concept to the problem being discussed.",
-                    "- **Suggested revision:** Review the key terms, then try explaining each example in your own words.",
-                    "- **Next step:** Re-read the transcript and note any terms you want to look up.",
-                ]
-                summary = "\n".join(summary_lines)
+                st.markdown(f"<style>{RESULTS_CSS}</style>", unsafe_allow_html=True)
+
+                file_name = st.session_state.uploaded_file_name or "lecture"
+                base = Path(file_name).stem
                 word_count = len(transcript.split())
                 read_minutes = max(1, round(word_count / 200))
-                key_points = sum(1 for line in summary_lines if line.startswith("- "))
+                key_points = sum(
+                    1 for line in summary.splitlines() if line.lstrip().startswith(("- ", "* "))
+                )
 
                 with card("results"):
                     st.markdown('<div class="section-title">Your lecture results</div>', unsafe_allow_html=True)
                     st.markdown(
-                        f'<div class="section-subtitle">Results for: {html.escape(st.session_state.uploaded_file_name)}</div>',
+                        f'<div class="section-subtitle">Results for: {html.escape(file_name)}</div>',
                         unsafe_allow_html=True,
                     )
                     st.markdown('<span class="status-pill">Complete</span>', unsafe_allow_html=True)
+                    if is_sample:
+                        st.caption("Showing sample text. Real transcription isn't connected yet.")
+
                     st.markdown(
                         '<div class="mini-grid">'
-                        f'<div class="mini"><div class="mini-v">{word_count}</div><div class="mini-l">Transcript words</div></div>'
+                        f'<div class="mini"><div class="mini-v">{word_count:,}</div><div class="mini-l">Transcript words</div></div>'
                         f'<div class="mini"><div class="mini-v">~{read_minutes} min</div><div class="mini-l">Reading time</div></div>'
                         f'<div class="mini"><div class="mini-v">{key_points}</div><div class="mini-l">Summary points</div></div>'
                         '</div>',
@@ -1881,29 +1931,73 @@ else:
                     )
 
                     tab_summary, tab_transcript = st.tabs(["📝 Summary", "🎙️ Transcript"])
+
+                    # ---- Summary tab ----
                     with tab_summary:
-                        st.markdown(summary)
-                        st.download_button(
-                            "⬇️ Download summary",
-                            data=summary,
-                            file_name="lecture_summary.md",
-                            mime="text/markdown",
-                            use_container_width=True,
-                        )
+                        if summary:
+                            st.markdown(summary)
+                        else:
+                            st.info("The summary isn't ready yet. The transcript is available in the next tab.")
+
+                        d1, d2 = st.columns(2)
+                        with d1:
+                            st.download_button(
+                                "⬇️ Download summary",
+                                data=summary or "No summary yet.",
+                                file_name=f"{base}_summary.md",
+                                mime="text/markdown",
+                                use_container_width=True,
+                                key="dl_summary",
+                            )
+                        with d2:
+                            st.download_button(
+                                "⬇️ Download full notes",
+                                data=f"# {base}\n\n{summary}\n\n---\n\n## Transcript\n\n{transcript}",
+                                file_name=f"{base}_notes.md",
+                                mime="text/markdown",
+                                use_container_width=True,
+                                key="dl_notes",
+                            )
+
+                    # ---- Transcript tab ----
                     with tab_transcript:
-                        st.write(transcript)
+                        query = st.text_input(
+                            "Search the transcript",
+                            key="tx_search",
+                            placeholder="🔍  Search a word or phrase",
+                            label_visibility="collapsed",
+                        ).strip()
+
+                        paragraphs = split_paragraphs(transcript)
+                        if query:
+                            pattern = re.compile(re.escape(query), re.IGNORECASE)
+                            shown = [p for p in paragraphs if pattern.search(p)]
+                            hits = len(pattern.findall(transcript))
+                            meta = f"{hits} match{'es' if hits != 1 else ''} in {len(shown)} paragraph{'s' if len(shown) != 1 else ''}"
+                        else:
+                            shown = paragraphs
+                            meta = f"{len(paragraphs)} paragraphs · {word_count:,} words"
+
+                        body = "".join(f"<p>{highlight(p, query)}</p>" for p in shown) \
+                            or '<p class="muted">No matches found.</p>'
+                        st.markdown(f'<div class="tx-meta">{meta}</div><div class="tx-box">{body}</div>',
+                                    unsafe_allow_html=True)
+
                         st.download_button(
                             "⬇️ Download transcript",
                             data=transcript,
-                            file_name="lecture_transcript.txt",
+                            file_name=f"{base}_transcript.txt",
                             mime="text/plain",
                             use_container_width=True,
+                            key="dl_transcript",
                         )
 
                 if st.button("＋ Process another lecture", use_container_width=True):
                     st.session_state.processed = False
                     st.session_state.uploaded_file_name = ""
                     st.session_state.uploaded_file_size = ""
+                    st.session_state.transcript = ""
+                    st.session_state.summary = ""
                     go("upload")
 
         # Recent lectures (this session)
