@@ -1079,6 +1079,37 @@ def run_pipeline(upload_id: str, on_stage=None, on_progress=None) -> str:
     return transcript
 
 
+def run_summary(transcript: str):
+    """Transcript -> Gemini study notes. Returns (summary_dict_or_None, error_message). Never raises,
+    so a Gemini problem can't throw away a transcript that took minutes to produce."""
+    try:
+        from summarizer import SummaryError, summarize_transcript
+    except Exception as e:
+        return None, (
+            "The summary tools could not be loaded. Add google-genai and pydantic to "
+            f"requirements.txt. (Details: {e})"
+        )
+    try:
+        data = summarize_transcript(
+            transcript,
+            get_secret("GEMINI_API_KEY"),
+            get_secret("GEMINI_MODEL") or None,
+        )
+        return data, ""
+    except SummaryError as e:
+        return None, str(e)
+    except Exception:
+        traceback.print_exc()
+        return None, "Couldn't generate the summary right now. Please try again."
+
+
+def summary_markdown(data) -> str:
+    if not data:
+        return ""
+    from summarizer import summary_to_markdown
+    return summary_to_markdown(data)
+
+
 def card(name: str):
     """A raised card that really wraps the widgets inside it."""
     return st.container(key=f"card_{name}")
@@ -2054,7 +2085,7 @@ else:
                             go("upload")
 
                 else:
-                    st.write("We download your recording, extract the audio and transcribe the speech.")
+                    st.write("We download your recording, extract the audio, transcribe the speech and write your summary.")
                     st.caption(
                         "This can take several minutes for a long lecture. "
                         "Please keep this tab open and don't click other pages until it finishes."
@@ -2091,9 +2122,17 @@ else:
                         st.session_state.pipeline_error = failure
                         st.rerun()
 
+                    # Gemini turns the transcript into study notes. If this step fails the student
+                    # still keeps the transcript and can retry from the Results page.
+                    with status_box:
+                        st.write("✨ Writing your summary...")
+                    summary_data, summary_error = run_summary(transcript)
+
                     status_box.update(label="Your lecture is ready", state="complete", expanded=False)
                     st.session_state.transcript = transcript
-                    st.session_state.summary = ""          # summary step comes next
+                    st.session_state.summary_data = summary_data
+                    st.session_state.summary_error = summary_error
+                    st.session_state.summary = summary_markdown(summary_data)
                     st.session_state.processed = True
                     st.session_state.processed_count += 1
                     st.session_state.history_loaded = False   # reload "Recent lectures" from the database
@@ -2120,8 +2159,10 @@ else:
                 base = Path(file_name).stem
                 word_count = len(transcript.split())
                 read_minutes = max(1, round(word_count / 200))
-                key_points = sum(
-                    1 for line in summary.splitlines() if line.lstrip().startswith(("- ", "* "))
+                summary_data = st.session_state.get("summary_data")
+                key_points = (
+                    len(summary_data.get("key_points", [])) if summary_data
+                    else sum(1 for line in summary.splitlines() if line.lstrip().startswith(("- ", "* ")))
                 )
 
                 with card("results"):
@@ -2147,10 +2188,57 @@ else:
 
                     # ---- Summary tab ----
                     with tab_summary:
+                        summary_error = st.session_state.get("summary_error", "")
                         if summary:
                             st.markdown(summary)
+                        elif summary_error:
+                            st.warning(f"The summary couldn't be created. {summary_error}")
+                            st.caption("Your transcript is safe. You can read and download it in the Transcript tab.")
                         else:
                             st.info("The summary isn't ready yet. The transcript is available in the next tab.")
+
+                        # Retry button: only when we have a real transcript but no summary yet.
+                        if transcript and not is_sample and not summary_data:
+                            if st.button("✨ Generate summary", type="primary", use_container_width=True, key="retry_summary"):
+                                with st.spinner("Writing your summary..."):
+                                    data, err = run_summary(transcript)
+                                st.session_state.summary_data = data
+                                st.session_state.summary_error = err
+                                st.session_state.summary = summary_markdown(data)
+                                st.rerun()
+
+                        # PDF / Word study notes (built from the structured summary)
+                        if summary_data:
+                            with_tx = st.checkbox(
+                                "Include the full transcript at the end of the PDF / Word file",
+                                value=False, key="incl_tx",
+                            )
+                            try:
+                                from doc_export import build_docx, build_pdf
+                                pdf_bytes = build_pdf(summary_data, file_name, transcript, with_tx)
+                                docx_bytes = build_docx(summary_data, file_name, transcript, with_tx)
+                            except Exception:
+                                traceback.print_exc()
+                                pdf_bytes = docx_bytes = None
+                                st.warning(
+                                    "Couldn't build the PDF / Word file. Check that reportlab and "
+                                    "python-docx are in requirements.txt."
+                                )
+                            if pdf_bytes and docx_bytes:
+                                p1, p2 = st.columns(2)
+                                with p1:
+                                    st.download_button(
+                                        "📄 Download PDF notes", data=pdf_bytes,
+                                        file_name=f"{base}_notes.pdf", mime="application/pdf",
+                                        type="primary", use_container_width=True, key="dl_pdf",
+                                    )
+                                with p2:
+                                    st.download_button(
+                                        "📝 Download Word notes", data=docx_bytes,
+                                        file_name=f"{base}_notes.docx",
+                                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                        use_container_width=True, key="dl_docx",
+                                    )
 
                         d1, d2 = st.columns(2)
                         with d1:
@@ -2211,6 +2299,8 @@ else:
                     st.session_state.uploaded_file_size = ""
                     st.session_state.transcript = ""
                     st.session_state.summary = ""
+                    st.session_state.summary_data = None
+                    st.session_state.summary_error = ""
                     go("upload")
 
         # Recent lectures (this session)
