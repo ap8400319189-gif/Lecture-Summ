@@ -7,8 +7,8 @@ google-api-python-client
 google-auth-httplib2
 google-auth-oauthlib
 requests
-faster-whisper>=1.0
-av>=12
+faster-whisper
+numpy
 google-genai
 pydantic
 reportlab
