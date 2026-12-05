@@ -68,10 +68,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-import av, faster_whisper, streamlit as st
-st.write("av:", av.__version__, av.__file__)
-st.write("faster-whisper:", faster_whisper.__version__)
-
 # ------------------------------------------------------------
 # Session state
 # ------------------------------------------------------------
@@ -951,6 +947,22 @@ def get_transcribe_lock():
     return threading.Lock()
 
 
+def _read_wav_16k(wav_path: str):
+    """Read the 16 kHz mono 16-bit WAV made by convert_to_wav() into a float32 array.
+
+    Passing an array to faster-whisper means it never calls PyAV's av.open(), which is
+    what raised "open() got an unexpected keyword argument 'metadata_errors'" on new PyAV.
+    """
+    import wave
+    import numpy as np
+
+    with wave.open(wav_path, "rb") as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2 or w.getframerate() != 16000:
+            raise RuntimeError("Unexpected audio format (expected 16 kHz mono 16-bit WAV).")
+        frames = w.readframes(w.getnframes())
+    return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def transcribe_with_fresh_model(audio, wav_path: str, model_name: str, on_progress=None) -> str:
     """Transcribe with faster-whisper (fast, low memory, real progress bar).
 
@@ -958,12 +970,33 @@ def transcribe_with_fresh_model(audio, wav_path: str, model_name: str, on_progre
     Set WHISPER_LANGUAGE (for example "en") in secrets to skip language detection.
     """
     try:
-        import faster_whisper  # noqa: F401
+        from faster_whisper import WhisperModel
     except ImportError:
         return _transcribe_with_openai_whisper(audio, wav_path, model_name)
-    return audio.transcribe_fast(
-        wav_path, model_name, language=get_secret("WHISPER_LANGUAGE") or None, on_progress=on_progress,
-    )
+
+    samples = _read_wav_16k(wav_path)
+    total_seconds = len(samples) / 16000.0
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    try:
+        segments, _info = model.transcribe(
+            samples,
+            language=get_secret("WHISPER_LANGUAGE") or None,
+            beam_size=1,
+            vad_filter=True,
+        )
+        parts = []
+        for seg in segments:               # segments are produced lazily while decoding
+            text = seg.text.strip()
+            if text:
+                parts.append(text)
+            if on_progress and total_seconds > 0:
+                on_progress(min(seg.end / total_seconds, 1.0))
+        if on_progress:
+            on_progress(1.0)
+        return " ".join(parts).strip()
+    finally:
+        del model
+        gc.collect()
 
 
 def _transcribe_with_openai_whisper(audio, wav_path: str, model_name: str) -> str:
