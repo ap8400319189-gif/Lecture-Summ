@@ -946,8 +946,23 @@ def get_transcribe_lock():
     return threading.Lock()
 
 
-def transcribe_with_fresh_model(audio, wav_path: str, model_name: str) -> str:
-    """Load a private Whisper model for this one run, then throw it away.
+def transcribe_with_fresh_model(audio, wav_path: str, model_name: str, on_progress=None) -> str:
+    """Transcribe with faster-whisper (fast, low memory, real progress bar).
+
+    Falls back to the old openai-whisper path if faster-whisper isn't installed.
+    Set WHISPER_LANGUAGE (for example "en") in secrets to skip language detection.
+    """
+    try:
+        import faster_whisper  # noqa: F401
+    except ImportError:
+        return _transcribe_with_openai_whisper(audio, wav_path, model_name)
+    return audio.transcribe_fast(
+        wav_path, model_name, language=get_secret("WHISPER_LANGUAGE") or None, on_progress=on_progress,
+    )
+
+
+def _transcribe_with_openai_whisper(audio, wav_path: str, model_name: str) -> str:
+    """Old slower path. Load a private Whisper model for this one run, then throw it away.
 
     Whisper attaches temporary hooks to the model while decoding. If a run is interrupted
     (Streamlit does that whenever the page reruns mid-script), a model that is shared between
@@ -1069,7 +1084,9 @@ def run_pipeline(upload_id: str, on_stage=None, on_progress=None) -> str:
         stage("transcribe")
         try:
             with get_transcribe_lock():
-                transcript = transcribe_with_fresh_model(audio, wav, get_secret("WHISPER_MODEL") or "tiny")
+                transcript = transcribe_with_fresh_model(
+                    audio, wav, get_secret("WHISPER_MODEL") or "base", on_progress,
+                )
         except Exception as e:
             traceback.print_exc()          # full details (with line numbers) go to the server log
             raise PipelineError(f"Transcription failed: {e}") from e
@@ -2094,7 +2111,7 @@ else:
                     stage_text = {
                         "download": "⬇️ Downloading your recording from Google Drive...",
                         "convert": "🎧 Extracting the audio...",
-                        "transcribe": "📝 Transcribing the speech (this is the slow part)...",
+                        "transcribe": "📝 Transcribing the speech (this is the slow part, the bar shows real progress)...",
                     }
                     ui = {}
                     status_box = st.status("Working on your lecture...", expanded=True)
@@ -2102,7 +2119,7 @@ else:
                     def on_stage(name):
                         with status_box:
                             st.write(stage_text[name])
-                            if name == "download":
+                            if name in ("download", "transcribe"):
                                 ui["bar"] = st.progress(0.0)
 
                     def on_progress(fraction):
