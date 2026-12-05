@@ -1,6 +1,7 @@
 import html
 import os
 import re
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 import streamlit as st
 import streamlit.components.v1 as components
+import requests
 
 DRIVE_UPLOADER = components.declare_component(
     "drive_uploader",
@@ -908,6 +910,127 @@ def highlight(text: str, query: str) -> str:
 
 
 # ============================================================
+
+
+# ------------------------------------------------------------
+# Lecture pipeline: Google Drive -> WAV -> Whisper transcript
+# ------------------------------------------------------------
+
+DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+
+
+class PipelineError(Exception):
+    """An error whose message is safe and useful to show to the student."""
+
+
+def _audio_tools():
+    # Imported lazily so the rest of the app still works if Whisper isn't installed.
+    try:
+        import audio_processor
+    except Exception as e:
+        raise PipelineError(
+            "The speech tools could not be loaded. Check that openai-whisper is in "
+            "requirements.txt and ffmpeg is in packages.txt. "
+            f"(Details: {e})"
+        ) from e
+    return audio_processor
+
+
+@st.cache_resource(show_spinner=False)
+def get_whisper_model(name: str):
+    import whisper
+    return whisper.load_model(name)   # loaded once, then reused by every user and rerun
+
+
+def fetch_download_info(upload_id: str) -> dict:
+    """Ask the Edge Function for a short-lived Drive token + file id (only for this student's lecture)."""
+    token = get_supabase_access_token()
+    if not token:
+        raise PipelineError("Your login session has expired. Please sign in again.")
+
+    try:
+        r = requests.post(
+            f"{SUPABASE_URL}/functions/v1/google-drive-upload",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "apikey": SUPABASE_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"action": "get-download-token", "upload_id": upload_id},
+            timeout=30,
+        )
+    except requests.RequestException as e:
+        raise PipelineError("Couldn't reach the server. Check your connection and try again.") from e
+
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+
+    if not r.ok or not data.get("access_token") or not data.get("drive_file_id"):
+        raise PipelineError(data.get("error") or f"The server returned an error ({r.status_code}).")
+    return data
+
+
+def download_drive_file(info: dict, dest_path: str, on_progress=None, chunk_size: int = 8 * 1024 * 1024) -> None:
+    """Stream the Drive file to disk (never holds the whole recording in memory)."""
+    try:
+        with requests.get(
+            f"{DRIVE_FILES_URL}/{info['drive_file_id']}",
+            params={"alt": "media"},
+            headers={"Authorization": f"Bearer {info['access_token']}"},
+            stream=True,
+            timeout=60,
+        ) as r:
+            if not r.ok:
+                raise PipelineError(f"Google Drive refused the download ({r.status_code}).")
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            with open(dest_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size):
+                    f.write(chunk)
+                    done += len(chunk)
+                    if on_progress and total:
+                        on_progress(min(done / total, 1.0))
+    except requests.RequestException as e:
+        raise PipelineError("The download from Google Drive was interrupted. Please try again.") from e
+
+
+def run_pipeline(upload_id: str, on_stage=None, on_progress=None) -> str:
+    """Drive file -> temp file -> 16 kHz mono WAV -> Whisper. Returns the transcript text."""
+    stage = on_stage or (lambda _name: None)
+    audio = _audio_tools()
+
+    stage("download")
+    info = fetch_download_info(upload_id)
+    suffix = Path(info.get("file_name") or "lecture.mp4").suffix or ".mp4"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, f"input{suffix}")   # fixed name avoids odd characters in file names
+        wav = os.path.join(tmp, "audio.wav")
+
+        download_drive_file(info, src, on_progress)
+
+        stage("convert")
+        try:
+            audio.convert_to_wav(src, wav)
+        except Exception as e:
+            detail = (getattr(e, "stderr", "") or str(e)).strip()
+            print("FFmpeg failed:", detail[-500:])   # technical detail goes to the server log only
+            raise PipelineError(
+                "Couldn't extract audio from this file. It may be corrupted or in an unsupported format."
+            ) from e
+
+        stage("transcribe")
+        try:
+            model = get_whisper_model(get_secret("WHISPER_MODEL") or "tiny")
+            transcript = audio.transcribe_audio(wav, model)
+        except Exception as e:
+            raise PipelineError(f"Transcription failed: {e}") from e
+
+    if not transcript:
+        raise PipelineError("No speech was detected in this recording.")
+    return transcript
 
 
 def card(name: str):
@@ -1857,34 +1980,78 @@ else:
 
         # Processing screen
         elif screen == "processing":
+            upload_id = st.session_state.get("drive_upload_id", "")
+            pipeline_error = st.session_state.get("pipeline_error", "")
+
             with card("processing"):
                 st.markdown('<div class="section-title">Processing your lecture</div>', unsafe_allow_html=True)
                 st.markdown(
                     f'<div class="section-subtitle">File: {html.escape(st.session_state.uploaded_file_name or "Your recording")}</div>',
                     unsafe_allow_html=True,
                 )
-                st.write("We extract the audio, transcribe the speech, and write a concise summary of your lecture.")
-                st.progress(0.25, text="Preparing audio")
-                st.progress(0.50, text="Transcribing speech")
-                st.progress(0.75, text="Generating summary")
-                st.progress(1.0, text="Preparing results")
 
-                if st.button("Show results", type="primary", use_container_width=True):
-                    with st.spinner("Preparing results..."):
-                        time.sleep(1.5)
-                    if not st.session_state.processed:
-                        st.session_state.processed_count += 1
-                        st.session_state.history.append(
-                            {
-                                "name": st.session_state.uploaded_file_name or "Lecture",
-                                "size": st.session_state.uploaded_file_size or "",
-                                "time": datetime.now(IST).strftime("%d %b, %I:%M %p"),
-                            }
-                        )
+                if not upload_id:
+                    st.warning("We couldn't find an uploaded lecture to process.")
+                    if st.button("← Back to upload", use_container_width=True):
+                        go("upload")
+
+                elif pipeline_error:
+                    st.error(pipeline_error)
+                    retry_col, back_col = st.columns(2)
+                    with retry_col:
+                        if st.button("Try again", type="primary", use_container_width=True):
+                            st.session_state.pipeline_error = ""
+                            st.rerun()
+                    with back_col:
+                        if st.button("← Back to upload", use_container_width=True):
+                            st.session_state.pipeline_error = ""
+                            go("upload")
+
+                else:
+                    st.write("We download your recording, extract the audio and transcribe the speech.")
+                    st.caption(
+                        "This can take several minutes for a long lecture. "
+                        "Please keep this tab open and don't click other pages until it finishes."
+                    )
+
+                    stage_text = {
+                        "download": "⬇️ Downloading your recording from Google Drive...",
+                        "convert": "🎧 Extracting the audio...",
+                        "transcribe": "📝 Transcribing the speech (this is the slow part)...",
+                    }
+                    ui = {}
+                    status_box = st.status("Working on your lecture...", expanded=True)
+
+                    def on_stage(name):
+                        with status_box:
+                            st.write(stage_text[name])
+                            if name == "download":
+                                ui["bar"] = st.progress(0.0)
+
+                    def on_progress(fraction):
+                        if "bar" in ui:
+                            ui["bar"].progress(fraction, text=f"{int(fraction * 100)}%")
+
+                    transcript, failure = "", ""
+                    try:
+                        transcript = run_pipeline(upload_id, on_stage, on_progress)
+                    except PipelineError as e:
+                        failure = str(e)
+                    except Exception as e:
+                        failure = friendly_error(e)
+
+                    if failure:
+                        status_box.update(label="Something went wrong", state="error", expanded=False)
+                        st.session_state.pipeline_error = failure
+                        st.rerun()
+
+                    status_box.update(label="Your lecture is ready", state="complete", expanded=False)
+                    st.session_state.transcript = transcript
+                    st.session_state.summary = ""          # summary step comes next
                     st.session_state.processed = True
+                    st.session_state.processed_count += 1
+                    st.session_state.history_loaded = False   # reload "Recent lectures" from the database
                     go("results")
-                if st.button("← Back to upload", use_container_width=True):
-                    go("upload")
 
         # Results screen
         elif screen == "results":
