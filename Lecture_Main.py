@@ -9,6 +9,9 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+import av, faster_whisper, streamlit as st
+st.write("av:", av.__version__, av.__file__)
+st.write("faster-whisper:", faster_whisper.__version__)
 
 IST = ZoneInfo("Asia/Kolkata")
 
