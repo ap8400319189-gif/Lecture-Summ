@@ -1,8 +1,11 @@
+import gc
 import html
 import os
 import re
 import tempfile
+import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -937,9 +940,28 @@ def _audio_tools():
 
 
 @st.cache_resource(show_spinner=False)
-def get_whisper_model(name: str):
+def get_transcribe_lock():
+    # One transcription at a time: free hosting has little memory, and Whisper models
+    # are not safe to use from two threads at once.
+    return threading.Lock()
+
+
+def transcribe_with_fresh_model(audio, wav_path: str, model_name: str) -> str:
+    """Load a private Whisper model for this one run, then throw it away.
+
+    Whisper attaches temporary hooks to the model while decoding. If a run is interrupted
+    (Streamlit does that whenever the page reruns mid-script), a model that is shared between
+    runs can keep those hooks and later fail with odd shape errors. A fresh model per run
+    can't inherit anything from an earlier run. The weights are cached on disk, so loading
+    is quick compared with the transcription itself.
+    """
     import whisper
-    return whisper.load_model(name)   # loaded once, then reused by every user and rerun
+    model = whisper.load_model(model_name)
+    try:
+        return audio.transcribe_audio(wav_path, model)
+    finally:
+        del model
+        gc.collect()
 
 
 def fetch_download_info(upload_id: str) -> dict:
@@ -1017,15 +1039,39 @@ def run_pipeline(upload_id: str, on_stage=None, on_progress=None) -> str:
         except Exception as e:
             detail = (getattr(e, "stderr", "") or str(e)).strip()
             print("FFmpeg failed:", detail[-500:])   # technical detail goes to the server log only
+            if "does not contain any stream" in detail or "matches no streams" in detail:
+                raise PipelineError(
+                    "This recording has no audio track, so there is nothing to transcribe. "
+                    "If it's a screen recording, record again with sound turned on."
+                ) from e
             raise PipelineError(
                 "Couldn't extract audio from this file. It may be corrupted or in an unsupported format."
             ) from e
 
+        # Sanity-check the extracted audio BEFORE spending minutes in Whisper.
+        wav_bytes = os.path.getsize(wav)
+        try:
+            duration = float(audio.get_audio_info(wav)["duration_seconds"])
+        except Exception:
+            duration = wav_bytes / 32000    # 16 kHz, mono, 16-bit = 32,000 bytes per second
+        try:
+            from importlib.metadata import version
+            versions = f"whisper={version('openai-whisper')} torch={version('torch')}"
+        except Exception:
+            versions = "versions unknown"
+        print(f"[pipeline] source={os.path.getsize(src)} B, wav={wav_bytes} B, duration={duration:.1f}s, {versions}")
+        if duration < 1.0:
+            raise PipelineError(
+                "We couldn't find any audio in this recording (it's empty or almost silent). "
+                "Check that the file has sound, then upload it again."
+            )
+
         stage("transcribe")
         try:
-            model = get_whisper_model(get_secret("WHISPER_MODEL") or "tiny")
-            transcript = audio.transcribe_audio(wav, model)
+            with get_transcribe_lock():
+                transcript = transcribe_with_fresh_model(audio, wav, get_secret("WHISPER_MODEL") or "tiny")
         except Exception as e:
+            traceback.print_exc()          # full details (with line numbers) go to the server log
             raise PipelineError(f"Transcription failed: {e}") from e
 
     if not transcript:
