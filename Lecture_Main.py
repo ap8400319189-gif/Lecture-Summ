@@ -212,6 +212,7 @@ def sign_out() -> None:
     st.session_state.clear_cookie = True
     st.session_state.history = []
     st.session_state.history_loaded = False
+    st.session_state.pop("confirm_delete", None)
 
 def load_history() -> None:
     # Recent lectures come from the database, so they survive refresh, logout and new devices.
@@ -1033,6 +1034,32 @@ def download_drive_file(info: dict, dest_path: str, on_progress=None, chunk_size
         raise PipelineError("The download from Google Drive was interrupted. Please try again.") from e
 
 
+def delete_lecture(upload_id: str) -> None:
+    """Ask the Edge Function to delete one of THIS student's lectures (Drive file + database row)."""
+    token = get_supabase_access_token()
+    if not token:
+        raise PipelineError("Your login session has expired. Please sign in again.")
+    try:
+        r = requests.post(
+            f"{SUPABASE_URL}/functions/v1/google-drive-upload",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "apikey": SUPABASE_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"action": "delete-upload", "upload_id": upload_id},
+            timeout=60,
+        )
+    except requests.RequestException as e:
+        raise PipelineError("Couldn't reach the server. Check your connection and try again.") from e
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if not r.ok or not data.get("success"):
+        raise PipelineError(data.get("error") or f"The server returned an error ({r.status_code}).")
+
+
 def run_pipeline(upload_id: str, on_stage=None, on_progress=None) -> str:
     """Drive file -> temp file -> 16 kHz mono WAV -> Whisper. Returns the transcript text."""
     stage = on_stage or (lambda _name: None)
@@ -1470,6 +1497,9 @@ with st.sidebar:
             go("upload")
         if st.button("Results", key="nav_results", icon=":material/description:", use_container_width=True):
             go("results" if st.session_state.processed else "upload")
+        if st.button("My files", key="nav_files", icon=":material/folder:", use_container_width=True):
+            st.session_state.confirm_delete = None
+            go("files")
 
     st.markdown('<div class="nav-label">Preferences</div>', unsafe_allow_html=True)
     if st.session_state.dark_mode:
@@ -1892,7 +1922,7 @@ if st.session_state.screen == "login":
 else:
     screen = st.session_state.screen
     st.markdown(
-        dashboard_css(st.session_state.dark_mode, "nav_results" if screen == "results" else "nav_upload"),
+        dashboard_css(st.session_state.dark_mode, {"results": "nav_results", "files": "nav_files"}.get(screen, "nav_upload")),
         unsafe_allow_html=True,
     )
 
@@ -2319,6 +2349,119 @@ else:
                     st.session_state.summary_data = None
                     st.session_state.summary_error = ""
                     go("upload")
+
+        # Manage files screen
+        elif screen == "files":
+            with card("files"):
+                st.markdown('<div class="section-title">My files</div>', unsafe_allow_html=True)
+                st.markdown(
+                    '<div class="section-subtitle">Your lecture recordings saved in your private Google Drive folder. '
+                    'Deleting a file removes the recording permanently.</div>',
+                    unsafe_allow_html=True,
+                )
+
+                notice = st.session_state.pop("files_notice", "")
+                if notice:
+                    st.success(notice)
+
+                try:
+                    files = (
+                        sb().table("lecture_uploads")
+                        .select("id,file_name,size_bytes,status,created_at")
+                        .order("created_at", desc=True)
+                        .limit(100)
+                        .execute()
+                        .data
+                    ) or []
+                except Exception as e:
+                    st.error(friendly_error(e))
+                    files = []
+
+                status_labels = {"completed": "Saved", "uploading": "Incomplete upload", "failed": "Failed upload"}
+
+                def forget_if_open(deleted_id: str) -> None:
+                    # Don't leave a deleted lecture's results/progress on screen.
+                    if st.session_state.get("drive_upload_id") == deleted_id:
+                        st.session_state.drive_upload_id = ""
+                        st.session_state.last_processed_upload_id = ""
+                        st.session_state.processed = False
+                        st.session_state.uploaded_file_name = ""
+                        st.session_state.uploaded_file_size = ""
+                        st.session_state.transcript = ""
+                        st.session_state.summary = ""
+                        st.session_state.summary_data = None
+                        st.session_state.summary_error = ""
+                    st.session_state.history_loaded = False
+
+                if not files:
+                    st.info("You haven't uploaded any lectures yet.")
+
+                for f in files:
+                    uid = f["id"]
+                    when = (
+                        datetime.fromisoformat(f["created_at"].replace("Z", "+00:00"))
+                        .astimezone(IST).strftime("%d %b %Y, %I:%M %p")
+                    )
+                    size = f"{(f.get('size_bytes') or 0) / (1024 * 1024):.2f} MB"
+                    label = status_labels.get(f.get("status"), str(f.get("status") or ""))
+
+                    info_col, btn_col = st.columns([5, 1.4], vertical_alignment="center")
+                    with info_col:
+                        st.markdown(
+                            f'<div class="row"><div class="row-icon">🎙️</div>'
+                            f'<div class="row-main"><div class="row-t">{html.escape(f["file_name"])}</div>'
+                            f'<div class="row-s">{size} · {when} · {html.escape(label)}</div></div></div>',
+                            unsafe_allow_html=True,
+                        )
+                    with btn_col:
+                        if st.session_state.get("confirm_delete") != uid:
+                            if st.button("🗑️ Delete", key=f"del_{uid}", use_container_width=True):
+                                st.session_state.confirm_delete = uid
+                                st.rerun()
+
+                    if st.session_state.get("confirm_delete") == uid:
+                        st.warning(
+                            f"Delete **{f['file_name']}** permanently? The recording is removed from "
+                            "Google Drive and this can't be undone."
+                        )
+                        yes_col, no_col = st.columns(2)
+                        with yes_col:
+                            if st.button("Yes, delete it", type="primary", key=f"yes_{uid}", use_container_width=True):
+                                try:
+                                    with st.spinner("Deleting..."):
+                                        delete_lecture(uid)
+                                    forget_if_open(uid)
+                                    st.session_state.confirm_delete = None
+                                    st.session_state.files_notice = f"Deleted {f['file_name']}."
+                                    st.rerun()
+                                except PipelineError as e:
+                                    st.error(str(e))
+                                except Exception as e:
+                                    st.error(friendly_error(e))
+                        with no_col:
+                            if st.button("Cancel", key=f"no_{uid}", use_container_width=True):
+                                st.session_state.confirm_delete = None
+                                st.rerun()
+
+                if files:
+                    with st.expander("Delete everything"):
+                        st.caption("Removes every recording above from Google Drive. This can't be undone.")
+                        sure = st.checkbox("I understand that all my recordings will be deleted", key="del_all_sure")
+                        if st.button("Delete all my files", disabled=not sure, key="del_all"):
+                            bar = st.progress(0.0)
+                            failed = 0
+                            for i, f in enumerate(files, 1):
+                                try:
+                                    delete_lecture(f["id"])
+                                    forget_if_open(f["id"])
+                                except Exception:
+                                    failed += 1
+                                bar.progress(i / len(files))
+                            st.session_state.files_notice = (
+                                "All files were deleted." if not failed
+                                else f"Deleted {len(files) - failed} of {len(files)} files. Please try the rest again."
+                            )
+                            st.rerun()
 
         # Recent lectures (this session)
         st.markdown(
