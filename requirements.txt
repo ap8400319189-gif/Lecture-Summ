@@ -8,3 +8,7 @@ google-auth-httplib2
 google-auth-oauthlib
 requests
 openai-whisper
+google-genai
+pydantic
+reportlab
+python-docx
