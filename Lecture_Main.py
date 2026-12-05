@@ -175,7 +175,7 @@ def friendly_error(error: Exception) -> str:
     if "expired" in msg or "otp" in msg or ("token" in msg and "invalid" in msg):
         return "That code is invalid or has expired. Request a new one."
     if "password" in msg and ("weak" in msg or "at least" in msg or "short" in msg):
-        return "Choose a stronger password (at least 8 characters)."
+        return "Choose a stronger password with at least 8 characters."
     if "same password" in msg:
         return "Choose a password different from your old one."
     if "network" in msg or "connection" in msg or "timed out" in msg:
@@ -788,15 +788,22 @@ button[kind="primaryFormSubmit"] p,
 [data-testid="stAlert"] div { background: transparent !important; color: var(--text) !important; }
 
 /* ---------- Progress ---------- */
-.stProgress > div > div {
+/* Style only the bar itself (role="progressbar"); styling its wrapper clipped any label text. */
+.stProgress, [data-testid="stProgress"] { overflow: visible !important; }
+.stProgress [role="progressbar"], [data-testid="stProgress"] [role="progressbar"] {
     background: var(--surface-2) !important;
     border-radius: 999px;
     height: 12px;
     border: 1px solid var(--border);
+    overflow: hidden;
 }
-.stProgress > div > div > div {
+.stProgress [role="progressbar"] > div, [data-testid="stProgress"] [role="progressbar"] > div {
     background: linear-gradient(90deg, var(--accent), var(--accent-2)) !important;
     border-radius: 999px;
+}
+.stage-line {
+    color: var(--text); font-weight: 600; line-height: 1.5;
+    white-space: normal; overflow-wrap: anywhere; margin: 6px 0 10px;
 }
 
 /* ---------- Tabs ---------- */
@@ -1141,7 +1148,7 @@ def run_pipeline(upload_id: str, on_stage=None, on_progress=None) -> str:
         print(f"[pipeline] source={os.path.getsize(src)} B, wav={wav_bytes} B, duration={duration:.1f}s, {versions}")
         if duration < 1.0:
             raise PipelineError(
-                "We couldn't find any audio in this recording (it's empty or almost silent). "
+                "We couldn't find any audio in this recording because it's empty or almost silent. "
                 "Check that the file has sound, then upload it again."
             )
 
@@ -1485,7 +1492,6 @@ if CookieController is not None:
     except Exception:
         cookies = None
 
-st.sidebar.caption(f"DEBUG cookie: {'found' if cookies and cookies.get(COOKIE_NAME) else 'none'}")
 
 if cookies is not None:
     try:
@@ -2175,23 +2181,30 @@ else:
                         "Please keep this tab open and don't click other pages until it finishes."
                     )
 
+                    # One stage line and ONE progress bar for the whole job.
+                    # Each stage owns a slice of the bar: download 0-20%, audio 20-25%, speech 25-100%.
                     stage_text = {
-                        "download": "⬇️ Downloading your recording from Google Drive...",
-                        "convert": "🎧 Extracting the audio...",
-                        "transcribe": "📝 Transcribing the speech (this is the slow part, the bar shows real progress)...",
+                        "download": "Downloading your recording...",
+                        "convert": "Extracting the audio...",
+                        "transcribe": "Transcribing the speech...",
                     }
-                    ui = {}
-                    status_box = st.status("Working on your lecture...", expanded=True)
+                    stage_range = {"download": (0.0, 0.20), "convert": (0.20, 0.05), "transcribe": (0.25, 0.75)}
+                    ui = {"base": 0.0, "span": 0.0}
+                    stage_box = st.empty()
+                    ui["bar"] = st.progress(0.0)
+
+                    def show_stage(text):
+                        stage_box.markdown(f'<div class="stage-line">{text}</div>', unsafe_allow_html=True)
+
+                    show_stage("Getting started...")
 
                     def on_stage(name):
-                        with status_box:
-                            st.write(stage_text[name])
-                            if name in ("download", "transcribe"):
-                                ui["bar"] = st.progress(0.0)
+                        ui["base"], ui["span"] = stage_range[name]
+                        show_stage(stage_text[name])
+                        ui["bar"].progress(ui["base"])
 
                     def on_progress(fraction):
-                        if "bar" in ui:
-                            ui["bar"].progress(fraction, text=f"{int(fraction * 100)}%")
+                        ui["bar"].progress(min(ui["base"] + ui["span"] * fraction, 1.0))
 
                     transcript, failure = "", ""
                     try:
@@ -2202,17 +2215,19 @@ else:
                         failure = friendly_error(e)
 
                     if failure:
-                        status_box.update(label="Something went wrong", state="error", expanded=False)
+                        stage_box.empty()
+                        ui["bar"].empty()
                         st.session_state.pipeline_error = failure
                         st.rerun()
 
                     # Gemini turns the transcript into study notes. If this step fails the student
                     # still keeps the transcript and can retry from the Results page.
-                    with status_box:
-                        st.write("✨ Writing your summary...")
+                    show_stage("Writing your summary...")
+                    ui["bar"].progress(1.0)
                     summary_data, summary_error = run_summary(transcript)
 
-                    status_box.update(label="Your lecture is ready", state="complete", expanded=False)
+                    stage_box.empty()
+                    ui["bar"].empty()
                     st.session_state.transcript = transcript
                     st.session_state.summary_data = summary_data
                     st.session_state.summary_error = summary_error
