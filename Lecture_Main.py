@@ -1787,6 +1787,8 @@ else:
                     key="drive_uploader",
                     default=None,
                 )
+                    if upload_result:
+                        st.write(upload_result)
 
                     if (
                         isinstance(upload_result, dict)
